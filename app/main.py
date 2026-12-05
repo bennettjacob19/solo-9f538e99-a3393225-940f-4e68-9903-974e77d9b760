@@ -17,9 +17,12 @@ range still recognizes the earlier restart.
 """
 from __future__ import annotations
 
+import errno
 import os
 import secrets
+import tempfile
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -53,28 +56,115 @@ class NFSServer:
         self.reads = 0
         self.syncs = 0
         self.lock = threading.Lock()
+        # Metrics/counter lock is separate from the I/O lock so reads never
+        # block behind a COMMIT that is fsyncing (or deliberately slow).
+        self.metric_lock = threading.Lock()
+        self.fault: dict | None = None  # next flush failure / slow sync (drill)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.touch(exist_ok=True)
 
     # caller must hold self.lock
+    def _take_fault(self) -> dict | None:
+        fault, self.fault = self.fault, None
+        return fault
+
+    def arm_fault(self, mode: str, after_bytes: int, delay_ms: int) -> dict:
+        with self.lock:
+            self.fault = {
+                "mode": mode,
+                "after_bytes": after_bytes,
+                "delay_ms": delay_ms,
+            }
+        return dict(self.fault)
+
+    # caller must hold self.lock
+    def _fsync_dir(self) -> None:
+        """Make the rename itself durable (best effort)."""
+        try:
+            dfd = os.open(self.path.parent, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dfd)
+        except OSError:
+            pass
+        finally:
+            os.close(dfd)
+
     def _flush_blocks(self, blocks: dict[int, bytes]) -> None:
-        with open(self.path, "r+b") as f:
-            for blk, data in blocks.items():
-                f.seek(blk * self.block_size)
-                f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+        """Persist every block in ``blocks`` with one fsync, all-or-nothing.
+
+        The export file is never modified in place: the new image is built in
+        a temporary file in the same directory, fsynced, and atomically
+        renamed over the export.  A failure at any point (including after
+        only part of a block was written) leaves the previous file intact,
+        and a concurrent reader always opens either the complete old image or
+        the complete new one.
+
+        Caller must hold self.lock.
+        """
+        if blocks:
+            fault = self._take_fault()
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.path.parent), prefix=f".{self.path.name}.", suffix=".tmp"
+            )
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "r+b") as staged:
+                    if self.path.exists():
+                        with open(self.path, "rb") as old:
+                            while chunk := old.read(1 << 20):
+                                staged.write(chunk)
+                    written = 0
+                    for blk, data in blocks.items():
+                        if fault and fault["mode"] == "fail":
+                            remaining = fault["after_bytes"] - written
+                            if remaining < len(data):
+                                # Simulated crash mid-block: only part of this
+                                # block reaches the staged file, which is then
+                                # discarded; the real export is never touched.
+                                staged.seek(blk * self.block_size)
+                                staged.write(data[: max(remaining, 0)])
+                                raise OSError(errno.EIO, "injected flush failure")
+                        staged.seek(blk * self.block_size)
+                        staged.write(data)
+                        written += len(data)
+                    staged.flush()
+                    if fault and fault["mode"] == "slow":
+                        time.sleep(fault["delay_ms"] / 1000)
+                    os.fsync(staged.fileno())
+                os.replace(tmp, self.path)
+            except BaseException:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            self._fsync_dir()
+        else:
+            # COMMIT of a range with no dirty blocks is still a sync point.
+            with open(self.path, "r+b") as f:
+                f.flush()
+                os.fsync(f.fileno())
         self.syncs += 1  # every COMMIT/FILE_SYNC write is one sync-to-disk
 
     def write(self, block_no: int, data: bytes, stable_how: str) -> dict:
-        with self.lock:
+        if len(data) != self.block_size:
+            raise ValueError("block size mismatch")
+        with self.metric_lock:
             self.requests += 1
             self.writes += 1
+        with self.lock:
             if stable_how == "UNSTABLE":
                 self.dirty[block_no] = data
                 committed = "UNSTABLE"
             else:  # DATA_SYNC / FILE_SYNC: straight to disk
+                # If this fails the previous disk image and any pending
+                # UNSTABLE content for this block are both left untouched.
                 self._flush_blocks({block_no: data})
+                # Disk now holds the new content: an older pending write for
+                # the same block must never be flushed back over it.
+                self.dirty.pop(block_no, None)
                 committed = "FILE_SYNC"
             return {
                 "block_no": block_no,
@@ -83,13 +173,17 @@ class NFSServer:
             }
 
     def commit(self, from_block: int, to_block: int) -> dict:
-        with self.lock:
+        with self.metric_lock:
             self.requests += 1
             self.commits += 1
+        with self.lock:
             in_range = {
                 b: d for b, d in self.dirty.items() if from_block <= b < to_block
             }
             persisted = sorted(in_range)
+            # On failure this raises before the cache is touched: the disk
+            # still holds the previous image and the pending blocks stay queued
+            # for the next COMMIT.
             self._flush_blocks(in_range)  # fsync even when empty: the sync point
             for b in in_range:
                 del self.dirty[b]
@@ -101,11 +195,14 @@ class NFSServer:
             }
 
     def read(self, from_block: int, to_block: int) -> bytes:
-        with self.lock:
+        with self.metric_lock:
             self.requests += 1
             self.reads += 1
         start = from_block * self.block_size
         length = (to_block - from_block) * self.block_size
+        # No lock needed for the data path: _flush_blocks only installs
+        # complete images via atomic rename, so this opens the old image while
+        # a sync is in progress and the new one afterwards.
         with open(self.path, "rb") as f:
             f.seek(start)
             data = f.read(length)
@@ -127,22 +224,31 @@ class NFSServer:
         """Format the disk (truncate export, drop dirty). Not a reboot."""
         with self.lock:
             self.dirty.clear()
-            with open(self.path, "wb"):
-                pass
+            self.fault = None
+            # Atomic replacement keeps a concurrent reader on a complete image.
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.path.parent), prefix=f".{self.path.name}.", suffix=".tmp"
+            )
+            os.close(fd)
+            os.replace(tmp_name, self.path)
             return {"truncated": True, "verifier": self.verifier}
 
     def stats(self) -> dict:
+        with self.metric_lock:
+            counters = {
+                "requests": self.requests,
+                "writes": self.writes,
+                "commits": self.commits,
+                "reads": self.reads,
+                "syncs": self.syncs,
+            }
         with self.lock:
             return {
                 "boot": self.boot,
                 "verifier": self.verifier,
                 "block_size": self.block_size,
                 "data_file": str(self.path),
-                "requests": self.requests,
-                "writes": self.writes,
-                "commits": self.commits,
-                "reads": self.reads,
-                "syncs": self.syncs,
+                **counters,
                 "dirty_blocks": sorted(self.dirty),
             }
 
@@ -155,6 +261,12 @@ class WriteReq(BaseModel):
     block_no: int = Field(ge=0, lt=MAX_BLOCKS)
     data_hex: str
     stable_how: str = "UNSTABLE"
+
+
+class FaultReq(BaseModel):
+    mode: str = "fail"  # "fail": next flush errors after after_bytes bytes
+    after_bytes: int = Field(default=0, ge=0)
+    delay_ms: int = Field(default=0, ge=0, le=60000)
 
 
 class CommitReq(BaseModel):
@@ -174,6 +286,8 @@ def index() -> dict:
             "GET  /nfs/read",
             "POST /admin/restart",
             "POST /admin/reset",
+            "POST /admin/fault",
+            "POST /admin/fault/clear",
             "GET  /stats",
             "POST /exercise/run",
         ],
@@ -194,14 +308,21 @@ def nfs_write(req: WriteReq) -> dict:
             f"fixed-size blocks only: need {server.block_size} bytes, "
             f"got {len(data)}",
         )
-    return server.write(req.block_no, data, req.stable_how)
+    try:
+        return server.write(req.block_no, data, req.stable_how)
+    except OSError as e:
+        # Simulated I/O failure: the old image is intact, respond 503.
+        raise HTTPException(503, f"flush failed: {e}")
 
 
 @app.post("/nfs/commit")
 def nfs_commit(req: CommitReq) -> dict:
     if req.from_block >= req.to_block:
         raise HTTPException(422, "from_block must be < to_block")
-    return server.commit(req.from_block, req.to_block)
+    try:
+        return server.commit(req.from_block, req.to_block)
+    except OSError as e:
+        raise HTTPException(503, f"flush failed: {e}")
 
 
 @app.get("/nfs/read")
@@ -223,6 +344,26 @@ def admin_restart() -> dict:
 @app.post("/admin/reset")
 def admin_reset() -> dict:
     return server.reset()
+
+
+@app.post("/admin/fault")
+def admin_fault(req: FaultReq) -> dict:
+    """Arm the next flush to fail after N bytes, or a slow sync (drill only).
+
+    A "fail" fault fires on the next non-empty flush (COMMIT or DATA_SYNC/
+    FILE_SYNC WRITE); a "slow" fault delays the fsync of the next non-empty
+    flush."""
+    if req.mode not in {"fail", "slow"}:
+        raise HTTPException(422, "mode must be 'fail' or 'slow'")
+    if req.mode == "slow" and req.delay_ms <= 0:
+        raise HTTPException(422, "slow mode needs delay_ms > 0")
+    return server.arm_fault(req.mode, req.after_bytes, req.delay_ms)
+
+
+@app.post("/admin/fault/clear")
+def admin_fault_clear() -> dict:
+    server.fault = None
+    return {"cleared": True}
 
 
 @app.get("/stats")
